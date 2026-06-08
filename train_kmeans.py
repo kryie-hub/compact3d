@@ -42,6 +42,36 @@ except ImportError:
     TENSORBOARD_FOUND = False
 
 
+def get_kmeans_schedule(iteration, opt, args, base_freq):
+    """Return whether k-Means quantization should run and how often to reassign."""
+    if not args.use_staged_quant:
+        freq_cls_assn = base_freq
+        if iteration > 3100:
+            freq_cls_assn = 100
+            if iteration > (opt.iterations - 5000):
+                freq_cls_assn = 5000
+        return iteration > args.kmeans_st_iter, freq_cls_assn
+
+    quant_start_iter = max(args.kmeans_st_iter, args.quant_warmup_iter)
+    if iteration <= quant_start_iter:
+        return False, base_freq
+
+    active_span = max(opt.iterations - quant_start_iter, 1)
+    stage_progress = (iteration - quant_start_iter) / active_span
+
+    if stage_progress < 0.33:
+        freq_cls_assn = max(args.quant_stage_freq * 4, 1)
+    elif stage_progress < 0.66:
+        freq_cls_assn = max(args.quant_stage_freq * 2, 1)
+    else:
+        freq_cls_assn = max(args.quant_stage_freq, 1)
+
+    if iteration > (opt.iterations - 5000):
+        freq_cls_assn = max(args.quant_stage_freq * 5, freq_cls_assn)
+
+    return True, freq_cls_assn
+
+
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, args):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
@@ -113,10 +143,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if iteration % 1000 == 0:
             gaussians.oneupSHdegree()
 
-        if iteration > 3100:
-            freq_cls_assn = 100
-            if iteration > (opt.iterations - 5000):
-                freq_cls_assn = 5000
+        quant_enabled, freq_cls_assn = get_kmeans_schedule(iteration, opt, args, args.kmeans_freq)
 
         # Pick a random Camera
         if not viewpoint_stack:
@@ -124,11 +151,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack)-1))
 
         # quantize params
-        if iteration > kmeans_st_iter:
+        if quant_enabled:
             if iteration % freq_cls_assn == 1:
                 assign = True
             else:
                 assign = False
+            if args.use_staged_quant and iteration == max(args.kmeans_st_iter, args.quant_warmup_iter) + 1:
+                assign = True
             if 'pos' in quantized_params:
                 kmeans_pos_q.forward_pos(gaussians, assign=assign)
             if 'dc' in quantized_params:
@@ -376,6 +405,12 @@ if __name__ == "__main__":
                         help='Number of assignment and centroid calculation iterations in k-Means')
     parser.add_argument('--kmeans_freq', type=int, default=100,
                         help='Frequency of cluster assignment in k-Means')
+    parser.add_argument('--use_staged_quant', action='store_true', default=False,
+                        help='enable warm-up and staged k-Means assignment frequency for Improvement A')
+    parser.add_argument('--quant_warmup_iter', type=int, default=15000,
+                        help='first iteration at which staged quantization is allowed')
+    parser.add_argument('--quant_stage_freq', type=int, default=100,
+                        help='base assignment frequency for the final staged quantization phase')
     parser.add_argument('--grad_thresh', type=float, default=0.0002,
                         help='threshold on xyz gradients for densification')
     parser.add_argument("--quant_params", nargs="+", type=str, default=['sh', 'dc', 'scale', 'rot'])

@@ -1,2 +1,6 @@
 ./output/
 ./orig_gsplat/
+__pycache__/
+logs/
+results/
+gaussian-splatting/
